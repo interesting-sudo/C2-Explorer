@@ -170,6 +170,7 @@ struct ExplorationData {
   int rv_backup_idx_ = 0;
   double rv_wait_start_time_ = -1.0;
   int initial_pending_centers_ = -1;
+  double latest_rem_ratio_ = 1.0;
   uint64_t local_state_ver_ = 0;
 };
 

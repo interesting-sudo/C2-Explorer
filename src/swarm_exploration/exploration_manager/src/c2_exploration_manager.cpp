@@ -305,15 +305,9 @@ int C2ExplorationManager::planExploreMotion(
                            : 0.0;
     const double rv_thresh = std::max(1.5, 0.5 * ep_->comm_range_);
     const bool far_from_rv = ((pos - ed_->active_rv_pos_).norm() > rv_thresh);
-    const double rem_ratio =
-        (ed_->initial_pending_centers_ > 0 &&
-            !ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.empty())
-            ? static_cast<double>(ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size()) /
-                  std::max(1, ed_->initial_pending_centers_ / std::max(1, ep_->drone_num_))
-            : 1.0;
-    if (disconnected && dt_k > ep_->sync_tau_grace_ && far_from_rv &&
-        rem_ratio >= ep_->sync_endgame_ratio_ &&
-        (ep_->sync_hard_rendezvous_ || R_k > 0.85)) {
+    const double rem_ratio = ed_->latest_rem_ratio_;
+    if (ep_->sync_hard_rendezvous_ && disconnected && dt_k > ep_->sync_tau_grace_ &&
+        far_from_rv && rem_ratio >= ep_->sync_endgame_ratio_) {
       Vector3d rv_dir = ed_->active_rv_pos_ - pos;
       double rv_yaw = std::atan2(rv_dir.y(), rv_dir.x());
       if (planTrajToView(pos, vel, acc, yaw, ed_->active_rv_pos_, rv_yaw) == SUCCEED) {
@@ -567,10 +561,7 @@ void C2ExplorationManager::findGridAndFrontierPath(const Vector3d& cur_pos,
     const double R_k = (dt_k > ep_->sync_tau_grace_)
                            ? (1.0 - std::exp(-ep_->sync_alpha_ * (dt_k - ep_->sync_tau_grace_)))
                            : 0.0;
-    const double rem_ratio = (ed_->initial_pending_centers_ > 0 && ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size() > 0)
-                                 ? static_cast<double>(ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size()) /
-                                       std::max(1, ed_->initial_pending_centers_ / std::max(1, ep_->drone_num_))
-                                 : 1.0;
+    const double rem_ratio = ed_->latest_rem_ratio_;
     if (disconnected && dt_k > ep_->sync_tau_grace_ && R_k > ep_->sync_theta_rv_ &&
         rem_ratio >= ep_->sync_endgame_ratio_) {
       grid_pos_vec = { ed_->active_rv_pos_ };
@@ -1432,6 +1423,7 @@ bool C2ExplorationManager::findGlobalTourOfGrid(const vector<Eigen::Vector3d>& p
     const double rem_ratio = (ed_->initial_pending_centers_ > 0)
                                  ? static_cast<double>(cur_pending) / ed_->initial_pending_centers_
                                  : 1.0;
+    ed_->latest_rem_ratio_ = rem_ratio;
     const bool endgame = (rem_ratio < ep_->sync_endgame_ratio_);
     const double now_s = ros::Time::now().toSec();
     const double dt_k = std::max(0.0, now_s - ed_->t_last_sync_);
