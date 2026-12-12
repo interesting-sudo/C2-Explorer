@@ -1,0 +1,17 @@
+{
+  "experiment_group": "exp1_main",
+  "method": "SYNC-Explorer",
+  "map_model": "open_plan_office",
+  "drone_num": 3,
+  "r_comm": 5.0000,
+  "seed": 1,
+  "completed": true,
+  "timed_out": false,
+  "final_coverage_pct": 0.0000,
+  "exploration_time_s": 0.1000,
+  "total_path_length_m": 0.0000,
+  "avg_velocity_mps": 0.0000,
+  "redundant_exploration_ratio_pct": 0.0000,
+  "mean_aoi_s": 0.0000,
+  "coverage_timeseries": [[0.00,0.00],[0.10,0.00]]
+}
