@@ -296,6 +296,34 @@ int C2ExplorationManager::planExploreMotion(
   }
 
   // std::cout << "Next view: " << next_pos.transpose() << ", " << next_yaw << std::endl;
+  if (ep_->sync_enable_ && ed_->has_rv_consensus_) {
+    const double now_s = ros::Time::now().toSec();
+    const double dt_k = std::max(0.0, now_s - ed_->t_last_sync_);
+    const bool disconnected = (ed_->neighbor_ids_.size() <= 1);
+    const double R_k = (dt_k > ep_->sync_tau_grace_)
+                           ? (1.0 - std::exp(-ep_->sync_alpha_ * (dt_k - ep_->sync_tau_grace_)))
+                           : 0.0;
+    const double rv_thresh = std::max(1.5, 0.5 * ep_->comm_range_);
+    const bool far_from_rv = ((pos - ed_->active_rv_pos_).norm() > rv_thresh);
+    const double rem_ratio =
+        (ed_->initial_pending_centers_ > 0 &&
+            !ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.empty())
+            ? static_cast<double>(ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size()) /
+                  std::max(1, ed_->initial_pending_centers_ / std::max(1, ep_->drone_num_))
+            : 1.0;
+    if (disconnected && dt_k > ep_->sync_tau_grace_ && far_from_rv &&
+        rem_ratio >= ep_->sync_endgame_ratio_ &&
+        (ep_->sync_hard_rendezvous_ || R_k > 0.85)) {
+      Vector3d rv_dir = ed_->active_rv_pos_ - pos;
+      double rv_yaw = std::atan2(rv_dir.y(), rv_dir.x());
+      if (planTrajToView(pos, vel, acc, yaw, ed_->active_rv_pos_, rv_yaw) == SUCCEED) {
+        ed_->next_pos_ = ed_->active_rv_pos_;
+        ed_->next_yaw_ = rv_yaw;
+        return SUCCEED;
+      }
+    }
+  }
+
   ed_->next_pos_ = next_pos;
   ed_->next_yaw_ = next_yaw;
 
@@ -530,6 +558,23 @@ void C2ExplorationManager::findGridAndFrontierPath(const Vector3d& cur_pos,
     grid_pos_vec = { ed_->region_tour_[1] };
   } else if (hgrid_->getNextGrid(ego_ids, grid_pos, grid_yaw)) {
     grid_pos_vec = { grid_pos };
+  }
+
+  if (ep_->sync_enable_ && !ep_->sync_hard_rendezvous_ && ed_->has_rv_consensus_) {
+    const double now_s = ros::Time::now().toSec();
+    const double dt_k = std::max(0.0, now_s - ed_->t_last_sync_);
+    const bool disconnected = (ed_->neighbor_ids_.size() <= 1);
+    const double R_k = (dt_k > ep_->sync_tau_grace_)
+                           ? (1.0 - std::exp(-ep_->sync_alpha_ * (dt_k - ep_->sync_tau_grace_)))
+                           : 0.0;
+    const double rem_ratio = (ed_->initial_pending_centers_ > 0 && ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size() > 0)
+                                 ? static_cast<double>(ed_->swarm_state_[ep_->drone_id_ - 1].center_positions_.size()) /
+                                       std::max(1, ed_->initial_pending_centers_ / std::max(1, ep_->drone_num_))
+                                 : 1.0;
+    if (disconnected && dt_k > ep_->sync_tau_grace_ && R_k > ep_->sync_theta_rv_ &&
+        rem_ratio >= ep_->sync_endgame_ratio_) {
+      grid_pos_vec = { ed_->active_rv_pos_ };
+    }
   }
 
   if (!ftr_ids.empty()) {
@@ -1394,23 +1439,13 @@ bool C2ExplorationManager::findGlobalTourOfGrid(const vector<Eigen::Vector3d>& p
     const double R_k = (dt_k > ep_->sync_tau_grace_)
                            ? (1.0 - std::exp(-ep_->sync_alpha_ * (dt_k - ep_->sync_tau_grace_)))
                            : 0.0;
-    if (!endgame && disconnected && dt_k > ep_->sync_tau_grace_ && ed_->has_rv_consensus_) {
-      if (ep_->sync_hard_rendezvous_) {
-        ed_->region_tour_.clear();
-        ed_->region_tour_.push_back(positions[0]);
-        ed_->region_tour_.push_back(ed_->active_rv_pos_);
-        ed_->last_grid_ids_ = grid_ids;
-        ed_->reallocated_ = false;
-        return true;
-      }
+    if (!endgame && disconnected && dt_k > ep_->sync_tau_grace_ && ed_->has_rv_consensus_ &&
+        !ep_->sync_hard_rendezvous_) {
       const double vm = std::max(0.5, ViewNode::vm_);
       const int num_c = std::min(static_cast<int>(center_positions.size()), dimension - 2);
       for (int i = 0; i < num_c; ++i) {
         const double d_rv = computeGraphDistance(center_positions[i], ed_->active_rv_pos_);
         mat(1, 2 + i) += ep_->sync_beta2_ * R_k * (d_rv / vm);
-      }
-      if (R_k > ep_->sync_theta_rv_) {
-        sync_steer_rv = true;
       }
     }
   }
@@ -1583,17 +1618,6 @@ bool C2ExplorationManager::findGlobalTourOfGrid(const vector<Eigen::Vector3d>& p
         ed_->region_tour_.push_back(center_positions[it->second]);
       } else {
         ed_->region_tour_.push_back(hgrid_->getCenter(gid));
-      }
-    }
-  }
-
-  if (sync_steer_rv && ed_->has_rv_consensus_ && !ed_->region_tour_.empty()) {
-    const double rv_thresh = std::max(1.5, 0.5 * ep_->comm_range_);
-    if ((positions[0] - ed_->active_rv_pos_).norm() > rv_thresh) {
-      if (ed_->region_tour_.size() >= 2) {
-        ed_->region_tour_.insert(ed_->region_tour_.begin() + 1, ed_->active_rv_pos_);
-      } else {
-        ed_->region_tour_.push_back(ed_->active_rv_pos_);
       }
     }
   }
