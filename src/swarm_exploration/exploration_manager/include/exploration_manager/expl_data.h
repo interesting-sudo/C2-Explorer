@@ -83,6 +83,7 @@ struct DroneState {
   vector<vector<Vector3d>> center_hulls_;  // Convex hull for each assigned center
   vector<int> center_grid_ids_;  // Grid id for each assigned center (same order as center_positions_)
   double recent_interact_time_;  // Stamp of latest opt with this drone
+  uint64_t state_ver_ = 0;       // Monotonic state version for merge consistency
 };
 
 struct ExplorationData {
@@ -160,6 +161,16 @@ struct ExplorationData {
   int plan_num_;
 
   bool init_;
+
+  // SYNC-Explorer AoI & Rendezvous consensus state
+  double t_last_sync_ = 0.0;
+  bool has_rv_consensus_ = false;
+  Vector3d active_rv_pos_ = Vector3d::Zero();
+  vector<Vector3d> backup_rv_positions_;
+  int rv_backup_idx_ = 0;
+  double rv_wait_start_time_ = -1.0;
+  int initial_pending_centers_ = -1;
+  uint64_t local_state_ver_ = 0;
 };
 
 struct ExplorationParam {
@@ -182,6 +193,21 @@ struct ExplorationParam {
   // Swarm
   int drone_num_;
   int drone_id_;
+
+  // SYNC-Explorer parameters
+  bool sync_enable_ = false;
+  bool sync_hard_rendezvous_ = false;
+  bool sync_no_contiguity_ = false;
+  double sync_tau_grace_ = 10.0;
+  double sync_alpha_ = 0.2;
+  double sync_beta1_ = 0.2;
+  double sync_beta2_ = 1.5;
+  double sync_theta_rv_ = 0.65;
+  double sync_t_wait_ = 2.0;
+  double sync_rv_gamma_ = 0.5;
+  double sync_rv_eta_ = 0.3;
+  double sync_endgame_ratio_ = 0.15;
+  double comm_range_ = 5.0;
 };
 
 }  // namespace c2_expl

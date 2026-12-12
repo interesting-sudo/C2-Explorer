@@ -128,6 +128,7 @@ void HGrid::getConsistentGrid(const vector<int>& last_ids, const vector<int>& cu
 }
 
 double HGrid::computeGridAdjacencyConsistencyFactor(const double path_cost) const {
+  if (disable_consistency_) return 1.0;
   if (!std::isfinite(path_cost) || path_cost <= 0.0) return 1.0;
 
   const double alpha = std::max(1e-3, std::abs(alpha_consistency_));

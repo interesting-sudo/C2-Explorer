@@ -82,6 +82,20 @@ void C2ExplorationManager::initialize(ros::NodeHandle& nh) {
   nh.param("exploration/prob_type", ep_->prob_type_, 1);
   nh.param("exploration/center_switch_penalty", ep_->center_switch_penalty_, 0.0);
   nh.param("exploration/center_stay_bonus", ep_->center_stay_bonus_, 0.0);
+  nh.param("communication/connection_threshold", ep_->comm_range_, 5.0);
+  nh.param("sync/enable", ep_->sync_enable_, false);
+  nh.param("sync/hard_rendezvous", ep_->sync_hard_rendezvous_, false);
+  nh.param("sync/no_contiguity", ep_->sync_no_contiguity_, false);
+  nh.param("sync/tau_grace", ep_->sync_tau_grace_, 10.0);
+  nh.param("sync/alpha", ep_->sync_alpha_, 0.2);
+  nh.param("sync/beta1", ep_->sync_beta1_, 0.2);
+  nh.param("sync/beta2", ep_->sync_beta2_, 1.5);
+  nh.param("sync/theta_rv", ep_->sync_theta_rv_, 0.65);
+  nh.param("sync/t_wait", ep_->sync_t_wait_, 2.0);
+  nh.param("sync/rv_gamma", ep_->sync_rv_gamma_, 0.5);
+  nh.param("sync/rv_eta", ep_->sync_rv_eta_, 0.3);
+  nh.param("sync/endgame_ratio", ep_->sync_endgame_ratio_, 0.15);
+  if (hgrid_) hgrid_->setDisableConsistency(ep_->sync_no_contiguity_);
 
   ed_->swarm_state_.resize(ep_->drone_num_);
   ed_->meeting_opt_stamps_.resize(ep_->drone_num_);
@@ -813,6 +827,18 @@ void C2ExplorationManager::allocateTasks(
     ROS_WARN("ACVRP total_demand=%d, cap=%d, drones=%d", total_demand, capacity, drone_num);
   }
 
+  // SYNC-Explorer Layer 1: mild rendezvous bias during connected CVRP allocation
+  if (ep_->sync_enable_ && ed_->has_rv_consensus_ && ep_->sync_beta1_ > 1e-6) {
+    const double vm = std::max(0.5, ViewNode::vm_);
+    for (int j = 0; j < center_num; ++j) {
+      const double d_rv = computeGraphDistance(use_center_positions[j], ed_->active_rv_pos_);
+      const double bias = ep_->sync_beta1_ * (d_rv / vm);
+      for (int i = 0; i < drone_num; ++i) {
+        use_mat(1 + i, 1 + drone_num + j) += bias;
+      }
+    }
+  }
+
   ofstream file(ep_->mtsp_dir_ + "/amtsp3_" + to_string(ep_->drone_id_) + ".atsp");
   file << "NAME : allocation\n";
 
@@ -1349,6 +1375,46 @@ bool C2ExplorationManager::findGlobalTourOfGrid(const vector<Eigen::Vector3d>& p
   }
 
   // Create problem file
+  // SYNC-Explorer Layer 2: AoI-driven soft rendezvous bias & endgame shutoff
+  bool sync_steer_rv = false;
+  if (ep_->sync_enable_) {
+    const int cur_pending = static_cast<int>(full_center_positions.size());
+    if (ed_->initial_pending_centers_ < 0 && cur_pending > 0) {
+      ed_->initial_pending_centers_ = cur_pending;
+    } else if (cur_pending > ed_->initial_pending_centers_) {
+      ed_->initial_pending_centers_ = cur_pending;
+    }
+    const double rem_ratio = (ed_->initial_pending_centers_ > 0)
+                                 ? static_cast<double>(cur_pending) / ed_->initial_pending_centers_
+                                 : 1.0;
+    const bool endgame = (rem_ratio < ep_->sync_endgame_ratio_);
+    const double now_s = ros::Time::now().toSec();
+    const double dt_k = std::max(0.0, now_s - ed_->t_last_sync_);
+    const bool disconnected = (ed_->neighbor_ids_.size() <= 1);
+    const double R_k = (dt_k > ep_->sync_tau_grace_)
+                           ? (1.0 - std::exp(-ep_->sync_alpha_ * (dt_k - ep_->sync_tau_grace_)))
+                           : 0.0;
+    if (!endgame && disconnected && dt_k > ep_->sync_tau_grace_ && ed_->has_rv_consensus_) {
+      if (ep_->sync_hard_rendezvous_) {
+        ed_->region_tour_.clear();
+        ed_->region_tour_.push_back(positions[0]);
+        ed_->region_tour_.push_back(ed_->active_rv_pos_);
+        ed_->last_grid_ids_ = grid_ids;
+        ed_->reallocated_ = false;
+        return true;
+      }
+      const double vm = std::max(0.5, ViewNode::vm_);
+      const int num_c = std::min(static_cast<int>(center_positions.size()), dimension - 2);
+      for (int i = 0; i < num_c; ++i) {
+        const double d_rv = computeGraphDistance(center_positions[i], ed_->active_rv_pos_);
+        mat(1, 2 + i) += ep_->sync_beta2_ * R_k * (d_rv / vm);
+      }
+      if (R_k > ep_->sync_theta_rv_) {
+        sync_steer_rv = true;
+      }
+    }
+  }
+
   ofstream file(ep_->mtsp_dir_ + "/amtsp2_" + to_string(ep_->drone_id_) + ".atsp");
   file << "NAME : amtsp\n";
   file << "TYPE : ATSP\n";
@@ -1517,6 +1583,17 @@ bool C2ExplorationManager::findGlobalTourOfGrid(const vector<Eigen::Vector3d>& p
         ed_->region_tour_.push_back(center_positions[it->second]);
       } else {
         ed_->region_tour_.push_back(hgrid_->getCenter(gid));
+      }
+    }
+  }
+
+  if (sync_steer_rv && ed_->has_rv_consensus_ && !ed_->region_tour_.empty()) {
+    const double rv_thresh = std::max(1.5, 0.5 * ep_->comm_range_);
+    if ((positions[0] - ed_->active_rv_pos_).norm() > rv_thresh) {
+      if (ed_->region_tour_.size() >= 2) {
+        ed_->region_tour_.insert(ed_->region_tour_.begin() + 1, ed_->active_rv_pos_);
+      } else {
+        ed_->region_tour_.push_back(ed_->active_rv_pos_);
       }
     }
   }
@@ -2155,6 +2232,164 @@ void C2ExplorationManager::keepCenterSubset(const vector<int>& keep_indices, con
   center_hulls.swap(filtered_center_hulls);
   center_ids.swap(filtered_center_ids);
   center_types.swap(filtered_center_types);
+}
+
+
+double C2ExplorationManager::computeGraphDistance(
+    const Vector3d& p1, const Vector3d& p2) const {
+  const double euclid = (p1 - p2).norm();
+  if (!hgrid_) return euclid;
+  auto cg = hgrid_->getConnectivityGraph();
+  if (!cg) return euclid;
+  std::vector<Position> node_pos;
+  std::vector<int> node_ids;
+  cg->getNodePositionsWithIDs(node_pos, node_ids);
+  if (node_ids.empty()) return euclid;
+
+  auto findNearest = [&](const Vector3d& pt) -> int {
+    int best_id = -1;
+    double best_d = 1e18;
+    for (size_t i = 0; i < node_ids.size(); ++i) {
+      double d = (node_pos[i] - pt).squaredNorm();
+      if (d < best_d) {
+        best_d = d;
+        best_id = node_ids[i];
+      }
+    }
+    return best_id;
+  };
+
+  int id1 = findNearest(p1);
+  int id2 = findNearest(p2);
+  if (id1 < 0 || id2 < 0 || id1 == id2) return euclid;
+  std::vector<int> path;
+  double d = cg->searchConnectivityGraphBFS(id1, id2, path);
+  if (!std::isfinite(d) || d <= 0.0 || d > 1e6) return euclid;
+  return d;
+}
+
+bool C2ExplorationManager::selectConsensusRendezvous(
+    const vector<Vector3d>& positions, const vector<Vector3d>& pending_centers,
+    Vector3d& rv_pos, vector<Vector3d>& rv_backups) const {
+  rv_backups.clear();
+  if (positions.empty()) return false;
+
+  auto cg = hgrid_ ? hgrid_->getConnectivityGraph() : nullptr;
+  if (!cg) {
+    rv_pos = Vector3d::Zero();
+    for (const auto& p : positions) rv_pos += p;
+    rv_pos /= static_cast<double>(positions.size());
+    return true;
+  }
+
+  std::vector<Position> node_pos;
+  std::vector<int> node_ids;
+  cg->getNodePositionsWithIDs(node_pos, node_ids);
+  if (node_ids.empty()) {
+    rv_pos = Vector3d::Zero();
+    for (const auto& p : positions) rv_pos += p;
+    rv_pos /= static_cast<double>(positions.size());
+    return true;
+  }
+
+  vector<int> v_cand;
+  vector<int> v_free;
+  for (int id : node_ids) {
+    auto node = cg->getNode(id);
+    if (!node || node->type_ != ConnectivityNode::TYPE::FREE) continue;
+    v_free.push_back(id);
+    int free_deg = 0;
+    for (const auto& e : node->neighbors_) {
+      if (e.type_ == ConnectivityEdge::TYPE::FREE) ++free_deg;
+    }
+    if (free_deg >= 2) v_cand.push_back(id);
+  }
+  if (v_cand.empty()) v_cand = v_free;
+  if (v_cand.empty()) v_cand = node_ids;
+
+  if (v_cand.size() > 30) {
+    vector<int> sub;
+    size_t step = std::max<size_t>(1, v_cand.size() / 30);
+    for (size_t i = 0; i < v_cand.size(); i += step) sub.push_back(v_cand[i]);
+    v_cand.swap(sub);
+  }
+
+  auto findNearest = [&](const Vector3d& pt) -> int {
+    int best_id = -1;
+    double best_d = 1e18;
+    for (size_t i = 0; i < node_ids.size(); ++i) {
+      double d = (node_pos[i] - pt).squaredNorm();
+      if (d < best_d) {
+        best_d = d;
+        best_id = node_ids[i];
+      }
+    }
+    return best_id;
+  };
+
+  vector<int> drone_nodes;
+  for (const auto& p : positions) drone_nodes.push_back(findNearest(p));
+
+  const int M = 3;
+  int best_cid = v_cand.front();
+  double best_j = 1e18;
+
+  for (int cid : v_cand) {
+    auto cnode = cg->getNode(cid);
+    if (!cnode) continue;
+    vector<double> d_drones;
+    d_drones.reserve(positions.size());
+    double sum_d = 0.0;
+    for (size_t k = 0; k < positions.size(); ++k) {
+      std::vector<int> p;
+      double d = (drone_nodes[k] == cid) ? 0.0 : cg->searchConnectivityGraphBFS(drone_nodes[k], cid, p);
+      if (!std::isfinite(d) || d > 1e6) d = (positions[k] - cnode->pos_).norm();
+      d_drones.push_back(d);
+      sum_d += d;
+    }
+    double d_mean = sum_d / std::max<size_t>(1, d_drones.size());
+    double var = 0.0;
+    for (double d : d_drones) var += (d - d_mean) * (d - d_mean);
+    double sigma_dist = std::sqrt(var / std::max<size_t>(1, d_drones.size()));
+
+    vector<double> d_tasks;
+    for (size_t t = 0; t < pending_centers.size(); ++t) {
+      d_tasks.push_back((pending_centers[t] - cnode->pos_).norm());
+    }
+    std::sort(d_tasks.begin(), d_tasks.end());
+    double d_task = 0.0;
+    int m_cnt = std::min<int>(M, d_tasks.size());
+    for (int m = 0; m < m_cnt; ++m) d_task += d_tasks[m];
+    if (m_cnt > 0) d_task /= m_cnt;
+
+    double j_rv = d_mean + ep_->sync_rv_gamma_ * d_task + ep_->sync_rv_eta_ * sigma_dist;
+    if (j_rv < best_j) {
+      best_j = j_rv;
+      best_cid = cid;
+    }
+  }
+
+  auto best_node = cg->getNode(best_cid);
+  rv_pos = best_node ? best_node->pos_ : positions.front();
+
+  vector<Vector3d> chosen = { rv_pos };
+  for (int cid : v_cand) {
+    if (rv_backups.size() >= 2) break;
+    auto cnode = cg->getNode(cid);
+    if (!cnode) continue;
+    bool far_enough = true;
+    for (const auto& sp : chosen) {
+      if ((cnode->pos_ - sp).norm() <= ep_->comm_range_) {
+        far_enough = false;
+        break;
+      }
+    }
+    if (far_enough) {
+      rv_backups.push_back(cnode->pos_);
+      chosen.push_back(cnode->pos_);
+    }
+  }
+  return true;
 }
 
 }  // namespace c2_expl

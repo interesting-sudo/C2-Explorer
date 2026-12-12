@@ -60,6 +60,12 @@ public:
 
   void allocateTasks(const AllocationRequest& request, AllocationResult& result);
 
+  // SYNC-Explorer Algorithm 1 & helpers
+  double computeGraphDistance(const Vector3d& p1, const Vector3d& p2) const;
+  bool selectConsensusRendezvous(const vector<Vector3d>& positions,
+      const vector<Vector3d>& pending_centers, Vector3d& rv_pos,
+      vector<Vector3d>& rv_backups) const;
+
   // Find optimal tour visiting unknown grid
   bool findGlobalTourOfGrid(const vector<Eigen::Vector3d>& positions,
       const vector<Eigen::Vector3d>& velocities, vector<int>& ids, vector<vector<int>>& others,

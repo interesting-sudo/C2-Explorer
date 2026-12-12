@@ -97,6 +97,10 @@ public:
   void getExploredGrids(vector<int>& grid_ids);
   int getUnknownCellsNum(const int& grid_id);
   Eigen::Vector3d getCenter(const int& grid_id);
+  ConnectivityGraph::Ptr getConnectivityGraph() const {
+    return grid1_ ? grid1_->getConnectivityGraph() : nullptr;
+  }
+  void setDisableConsistency(bool disable) { disable_consistency_ = disable; }
   unique_ptr<Astar> path_finder_;
 
 private:
@@ -180,6 +184,7 @@ private:
   double global_vm_ = 2.0;            // Reference max speed for global tour extra cost.
   double global_am_ = 2.0;            // Reference max acceleration for global tour extra cost.
   double global_vz_ = 2.0;            // Reference max vertical speed for z-change time.
+  bool disable_consistency_ = false;
   double alpha_consistency_;  // Alpha in rho = path_cost / (alpha * grid_size), default 1.2.
   double path_cost_adjacent_thresh_ = 1.0;  // Rho threshold for path-cost consistency factor.
   double convex_split_hull_area_ratio_;

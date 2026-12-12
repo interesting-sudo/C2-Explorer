@@ -28,6 +28,14 @@
 using Eigen::Vector4d;
 
 namespace c2_expl {
+
+struct SyncRvPayload {
+  bool has_rv = false;
+  Vector3d rv_pos = Vector3d::Zero();
+  vector<Vector3d> rv_backups;
+};
+static thread_local SyncRvPayload g_sync_rv_payload;
+
 C2ExplorationFSM::C2ExplorationFSM() {
 }
 
@@ -82,6 +90,7 @@ void C2ExplorationFSM::init(ros::NodeHandle& nh) {
   fd_->avoid_collision_ = false;
   fd_->go_back_ = false;
   fd_->expl_start_time_ = ros::Time(0.0);
+  expl_manager_->ed_->t_last_sync_ = ros::Time::now().toSec();
 
   // ROS interfaces
   exec_timer_ = nh.createTimer(ros::Duration(0.01), &C2ExplorationFSM::FSMCallback, this);
@@ -655,6 +664,7 @@ void C2ExplorationFSM::droneStateTimerCallback(const ros::TimerEvent& e) {
   }
   msg.recent_attempt_time = state.recent_attempt_time_;
   msg.stamp = state.stamp_;
+  msg.state_ver = ++expl_manager_->ed_->local_state_ver_;
 
   drone_state_pub_.publish(msg);
 }
@@ -666,6 +676,11 @@ void C2ExplorationFSM::droneStateMsgCallback(const exploration_manager::DroneSta
 
   auto& drone_state = expl_manager_->ed_->swarm_state_[msg->drone_id - 1];
   if (drone_state.stamp_ + 1e-4 >= msg->stamp) return;  // Avoid unordered msg
+  if (msg->state_ver > 0 && drone_state.state_ver_ > msg->state_ver) return;
+  if (msg->state_ver > 0) drone_state.state_ver_ = msg->state_ver;
+  expl_manager_->ed_->t_last_sync_ = ros::Time::now().toSec();
+  expl_manager_->ed_->rv_wait_start_time_ = -1.0;
+  expl_manager_->ed_->rv_backup_idx_ = 0;
 
   const vector<Vector3d> old_center_positions = drone_state.center_positions_;
   const vector<int> old_center_ids = drone_state.center_ids_;
@@ -718,6 +733,29 @@ void C2ExplorationFSM::optTimerCallback(const ros::TimerEvent& e) {
   }
 
   comm_graph_->getNeighborIds(expl_manager_->ed_->neighbor_ids_);
+
+  // SYNC-Explorer Algorithm 3: bounded wait T_wait at v_r* and deterministic V_backup fallback
+  if (expl_manager_->ep_->sync_enable_ && ed->has_rv_consensus_ &&
+      state_ != INIT && state_ != WAIT_TRIGGER && state_ != FINISH) {
+    const double now_rv = ros::Time::now().toSec();
+    if (ed->neighbor_ids_.size() > 1) {
+      ed->rv_wait_start_time_ = -1.0;
+    } else {
+      const double rv_thresh = std::max(1.5, 0.5 * expl_manager_->ep_->comm_range_);
+      if ((fd_->odom_pos_ - ed->active_rv_pos_).norm() <= rv_thresh) {
+        if (ed->rv_wait_start_time_ < 0.0) {
+          ed->rv_wait_start_time_ = now_rv;
+        } else if ((now_rv - ed->rv_wait_start_time_) > expl_manager_->ep_->sync_t_wait_) {
+          if (ed->rv_backup_idx_ < static_cast<int>(ed->backup_rv_positions_.size())) {
+            ed->active_rv_pos_ = ed->backup_rv_positions_[ed->rv_backup_idx_++];
+          } else {
+            ed->has_rv_consensus_ = false;
+          }
+          ed->rv_wait_start_time_ = -1.0;
+        }
+      }
+    }
+  }
 
   // Select nearby drone not interacting with recently
   auto& states = expl_manager_->ed_->swarm_state_;
@@ -1113,7 +1151,29 @@ void C2ExplorationFSM::optTimerCallback(const ros::TimerEvent& e) {
     optDebugWarn(fp_, "[Meeting Opt Debug] optTimer return: host not found in participant_ids");
     return;
   }
-  forEachRemoteParticipant(drone_ids, getId(), [&](size_t i, int to_id) {
+  g_sync_rv_payload.has_rv = false;
+  if (expl_manager_->ep_->sync_enable_) {
+    vector<Vector3d> rv_positions;
+    vector<Vector3d> rv_pending;
+    for (int pid : drone_ids) rv_positions.push_back(states[pid - 1].pos_);
+    for (const auto& vec : alloc_centers) {
+      for (const auto& c : vec) rv_pending.push_back(c);
+    }
+    Vector3d rv_pos;
+    vector<Vector3d> rv_backups;
+    if (expl_manager_->selectConsensusRendezvous(rv_positions, rv_pending, rv_pos, rv_backups)) {
+      ed->has_rv_consensus_ = true;
+      ed->active_rv_pos_ = rv_pos;
+      ed->backup_rv_positions_ = rv_backups;
+      ed->rv_backup_idx_ = 0;
+      ed->rv_wait_start_time_ = -1.0;
+      g_sync_rv_payload.has_rv = true;
+      g_sync_rv_payload.rv_pos = rv_pos;
+      g_sync_rv_payload.rv_backups = rv_backups;
+    }
+  }
+
+    forEachRemoteParticipant(drone_ids, getId(), [&](size_t i, int to_id) {
     if (fp_ && fp_->debug_opt_output_) {
       ROS_WARN_STREAM("[Meeting Opt] Host " << getId() << " send proposal to " << to_id
                                             << " ego=" << alloc_ids[host_idx].size()
@@ -1153,6 +1213,19 @@ void C2ExplorationFSM::optMsgCallback(const exploration_manager::MeetingOptConst
   const int from_idx = msg->from_drone_id - 1;
   constexpr double kStampEps = 1e-4;
   auto ed = expl_manager_->ed_;
+  if (is_proposal || is_commit || is_finalize) {
+    ed->t_last_sync_ = ros::Time::now().toSec();
+    ed->rv_wait_start_time_ = -1.0;
+    if (msg->has_rv) {
+      ed->has_rv_consensus_ = true;
+      ed->active_rv_pos_ = Vector3d(msg->rv_pos.x, msg->rv_pos.y, msg->rv_pos.z);
+      ed->backup_rv_positions_.clear();
+      for (const auto& bp : msg->rv_backups) {
+        ed->backup_rv_positions_.emplace_back(bp.x, bp.y, bp.z);
+      }
+      ed->rv_backup_idx_ = 0;
+    }
+  }
   auto& state1 = ed->swarm_state_[msg->from_drone_id - 1];  // Requesting drone.
   auto& state2 = ed->swarm_state_[getId() - 1];             // Local drone.
 
@@ -2188,6 +2261,17 @@ void C2ExplorationFSM::sendMeetingOptAdaptive(ros::Publisher& opt_pub, const sha
   opt.stamp = stamp;
   opt.phase = phase;
   fillMeetingOptPayload(ego_ids, other_ids, ego_centers, other_centers, ego_hulls, other_hulls, opt);
+  opt.has_rv = g_sync_rv_payload.has_rv;
+  if (g_sync_rv_payload.has_rv) {
+    opt.rv_pos.x = g_sync_rv_payload.rv_pos.x();
+    opt.rv_pos.y = g_sync_rv_payload.rv_pos.y();
+    opt.rv_pos.z = g_sync_rv_payload.rv_pos.z();
+    for (const auto& bp : g_sync_rv_payload.rv_backups) {
+      geometry_msgs::Point pt;
+      pt.x = bp.x(); pt.y = bp.y(); pt.z = bp.z();
+      opt.rv_backups.push_back(pt);
+    }
+  }
   publishRepeated(opt_pub, opt, getMeetingOptRepeatNum(fp, phase));
 }
 

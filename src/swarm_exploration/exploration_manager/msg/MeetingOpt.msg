@@ -13,3 +13,8 @@ int32[] ego_hull_offsets
 geometry_msgs/Point[] ego_hull_points
 int32[] other_hull_offsets
 geometry_msgs/Point[] other_hull_points
+
+bool has_rv
+geometry_msgs/Point rv_pos
+geometry_msgs/Point[] rv_backups
+uint64 state_ver
