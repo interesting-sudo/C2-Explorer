@@ -79,4 +79,6 @@
     <!-- Other tools can request additional information be placed here -->
 
   </export>
+  <build_depend>quadrotor_msgs</build_depend>
+  <exec_depend>quadrotor_msgs</exec_depend>
 </package>
